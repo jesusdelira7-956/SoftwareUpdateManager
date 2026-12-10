@@ -79,6 +79,10 @@ def build():
         "--hidden-import=network_auditor",
         "--hidden-import=security_auditor",
         "--hidden-import=agent_bridge",
+        "--hidden-import=detection_engines",
+        "--hidden-import=execution_pipeline",
+        "--hidden-import=local_ai_advisor",
+        "--hidden-import=cve_auditor",
         str(SCRIPT_PATH),
     ]
 

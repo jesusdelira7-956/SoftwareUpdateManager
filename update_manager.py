@@ -37,9 +37,13 @@ from typing import Optional, Dict, List, Tuple, Any
 from security_auditor import SecurityAuditor
 import network_auditor
 import agent_bridge
+import detection_engines
+import execution_pipeline
+import local_ai_advisor
+import cve_auditor
 
 APP_NAME = "Software Update Manager"
-APP_VERSION = "2.6.0"
+APP_VERSION = "3.0.0"
 APP_DIR = Path(__file__).parent.resolve()
 LOG_FILE = APP_DIR / "update_history.log"
 DONATION_URL = "https://buymeacoffee.com/JesseInTheLab"
@@ -1515,10 +1519,17 @@ def check_winget_upgrades(
     security_auditor: Optional[SecurityAuditor] = None,
     include_pinned: bool = True,
     include_standalone: bool = True,
+    include_ecosystems: bool = False,
+    include_cves: bool = True,
 ) -> list:
     """
-    Query Winget upgradable packages (including unknown/pinned versions) plus
-    verified standalone GitHub releases (e.g., AnythingLLM), returning security-audited records.
+    v3.0 Multi-Source Update Scanner:
+    1. Microsoft.WinGet.Client structured JSON (with seamless CLI table fallback).
+    2. Native WinGet pinned packages (--include-pinned) synced with PinSync.
+    3. Actionable Microsoft Store / MSIX packages (StoreMsixEngine).
+    4. Generalized Electron app-update.yml + AnythingLLM GitHub Releases.
+    5. Optional Multi-Ecosystem Dev Scanners (npm -g, Scoop, Chocolatey, uv).
+    6. SemVer Risk classification (Patch/Minor/Major) + OSV.dev/CISA KEV CVE badges.
     """
     if installed is None:
         installed = scan_installed_registry_apps()
@@ -1527,24 +1538,33 @@ def check_winget_upgrades(
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-    cmd = ["winget", "upgrade", "--include-unknown", "--accept-source-agreements"]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        startupinfo=startupinfo,
-    )
-    primary_rows = _parse_winget_upgrade_table(proc.stdout)
+    # 1. Try Microsoft.WinGet.Client structured JSON first, fall back to CLI table parser
+    wg_client = detection_engines.WinGetClientEngine()
+    ok_com, primary_rows = wg_client.get_upgradable_packages(include_pinned=False)
+    if not ok_com:
+        cmd = ["winget", "upgrade", "--include-unknown", "--accept-source-agreements"]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            startupinfo=startupinfo,
+        )
+        primary_rows = _parse_winget_upgrade_table(proc.stdout)
+
+    native_pins = execution_pipeline.PinSync.list_native_pins() if include_pinned else set()
 
     upgradable_apps: List[dict] = []
     seen_ids = set()
     for row in primary_rows:
-        seen_ids.add(row["id"].lower())
-        upgradable_apps.append(_audit_and_build_upgrade_item(row, installed, auditor))
+        rid = row["id"].lower()
+        seen_ids.add(rid)
+        extra = {"is_pinned": True, "status": "📌 Pinned (Hold)", "tag": "reboot"} if rid in native_pins else None
+        upgradable_apps.append(_audit_and_build_upgrade_item(row, installed, auditor, extra=extra))
 
+    # 2. Pinned Winget packages not surfaced in primary scan
     if include_pinned:
         try:
             pin_cmd = [
@@ -1577,10 +1597,83 @@ def check_winget_upgrades(
         except Exception:
             pass
 
-    if include_standalone and "mintplexlabs.anythingllm" not in seen_ids:
-        standalone_item = _query_anythingllm_github_update(installed, auditor)
-        if standalone_item:
-            upgradable_apps.append(standalone_item)
+    # 3. Actionable Microsoft Store / MSIX packages
+    try:
+        for srow in detection_engines.StoreMsixEngine.get_store_upgrades():
+            if srow["id"].lower() not in seen_ids:
+                seen_ids.add(srow["id"].lower())
+                upgradable_apps.append(
+                    _audit_and_build_upgrade_item(srow, installed, auditor, extra={"is_store": True})
+                )
+    except Exception:
+        pass
+
+    # 4. Standalone GitHub Release apps (AnythingLLM + generalized Electron app-update.yml)
+    if include_standalone:
+        if "mintplexlabs.anythingllm" not in seen_ids:
+            standalone_item = _query_anythingllm_github_update(installed, auditor)
+            if standalone_item:
+                seen_ids.add("mintplexlabs.anythingllm")
+                upgradable_apps.append(standalone_item)
+        try:
+            el_scanner = detection_engines.ElectronGithubScanner()
+            for erow in el_scanner.scan_electron_apps(installed, skip_ids=seen_ids):
+                if erow["id"].lower() not in seen_ids:
+                    seen_ids.add(erow["id"].lower())
+                    upgradable_apps.append(
+                        _audit_and_build_upgrade_item(
+                            erow,
+                            installed,
+                            auditor,
+                            extra={
+                                "direct_installer_url": erow.get("direct_installer_url", ""),
+                                "install_dir": erow.get("install_dir", ""),
+                                "silent_args": erow.get("silent_args", ["/S"]),
+                                "release_notes_url": erow.get("release_notes_url", ""),
+                                "release_notes": erow.get("release_notes", ""),
+                            },
+                        )
+                    )
+        except Exception:
+            pass
+
+    # 5. Optional Multi-Ecosystem Dev Package Managers (npm -g, Scoop, Chocolatey, uv)
+    if include_ecosystems:
+        try:
+            eco_scanner = detection_engines.MultiEcosystemScanner()
+            for erow in eco_scanner.scan_all():
+                if erow["id"].lower() not in seen_ids:
+                    seen_ids.add(erow["id"].lower())
+                    upgradable_apps.append({
+                        "name": erow["name"],
+                        "id": erow["id"],
+                        "current": erow["current"],
+                        "available": erow["available"],
+                        "source": erow["source"],
+                        "ecosystem": erow.get("ecosystem", ""),
+                        "upgrade_cmd": erow.get("upgrade_cmd", []),
+                        "status": "Pending Update",
+                        "tag": "pending",
+                        "security": {"tier": "TRUSTED", "badge": "🟢 Verified Eco", "allow_auto_update": True, "reasons": []},
+                        "trust": "🟢 Verified Eco",
+                        "trust_tier": "TRUSTED",
+                    })
+        except Exception:
+            pass
+
+    # 6. SemVer Risk Classification (Patch / Minor / Major)
+    for app in upgradable_apps:
+        sv = execution_pipeline.SemVerClassifier.classify_bump(app.get("current", ""), app.get("available", ""))
+        app["semver_level"] = sv["level"]
+        app["semver_badge"] = sv["badge"]
+        app["is_major"] = sv["is_major"]
+
+    # 7. CVE & CISA KEV Priority Badges (floats vulnerable items to top)
+    if include_cves and upgradable_apps:
+        try:
+            upgradable_apps = cve_auditor.VulnerabilityAuditor().audit_updates_for_cves(upgradable_apps)
+        except Exception:
+            pass
 
     return upgradable_apps
 
@@ -1882,10 +1975,17 @@ class UpdateManagerApp(tk.Tk):
         self.search_var.trace_add("write", lambda *_: self._refresh_updates_tree())
         self.inv_search_var = tk.StringVar()
         self.inv_search_var.trace_add("write", lambda *_: self._refresh_inventory_tree())
+        self.active_filter_pill = tk.StringVar(value="ALL")
         self.silent_mode_var = tk.BooleanVar(value=True)
         self.restore_point_var = tk.BooleanVar(value=True)
         self.include_unverified_var = tk.BooleanVar(value=False)
+        self.hold_major_var = tk.BooleanVar(value=False)
+        self.parallel_prefetch_var = tk.BooleanVar(value=True)
+        self.scan_ecosystems_var = tk.BooleanVar(value=False)
+        self.auto_close_after_batch_var = tk.BooleanVar(value=False)
+        self.process_guard_policy_var = tk.StringVar(value="prompt")  # prompt | auto_close | skip
         self.agent_tier_var = tk.IntVar(value=agent_bridge.get_active_tier())
+        self.last_failed_context: Optional[dict] = None
 
         # Pre-Update Security & Trust Gate
         self.security_auditor = SecurityAuditor()
@@ -2199,6 +2299,13 @@ class UpdateManagerApp(tk.Tk):
         )
         btn_copy.pack(side=tk.RIGHT, padx=2, pady=2)
 
+        btn_diag_fail = tk.Button(
+            self.log_header, text="🔍 Diagnose Failure (AI)", command=self.diagnose_last_failure,
+            bg="#7c2d12", fg="#fde047", activebackground="#9a3412", activeforeground="#ffffff",
+            relief="flat", font=("Segoe UI", 8, "bold"), padx=7, pady=1, cursor="hand2"
+        )
+        btn_diag_fail.pack(side=tk.RIGHT, padx=2, pady=2)
+
         btn_clear = tk.Button(
             self.log_header, text="🗑 Clear", command=self.clear_log,
             bg="#334155", fg="#cbd5e1", activebackground="#0284c7", activeforeground="#ffffff",
@@ -2323,26 +2430,58 @@ class UpdateManagerApp(tk.Tk):
             bg="#4338ca", fg="#ffffff", relief="flat", font=("Segoe UI", 8, "bold"), padx=7, pady=2, cursor="hand2"
         ).pack(side=tk.LEFT, padx=3)
 
+        # Focused Filter Pills Bar (v3.0)
+        pill_bar = tk.Frame(self.tab_updater, bg=self.bg_color)
+        pill_bar.pack(fill=tk.X, pady=(0, 4))
+        self._pill_buttons = {}
+        pills_spec = [
+            ("ALL", "📋 All Updates"),
+            ("CVE", "🔴 Security / CVE"),
+            ("MAJOR", "🟠 Major Jumps"),
+            ("STORE", "🛍️ Store / MSIX"),
+            ("ECO", "📦 Dev Ecosystems"),
+            ("ISSUE", "⚠️ Failed / Pinned"),
+        ]
+        for p_key, p_lbl in pills_spec:
+            b = tk.Button(
+                pill_bar,
+                text=p_lbl,
+                command=lambda k=p_key: self._set_filter_pill(k),
+                bg="#0284c7" if p_key == "ALL" else "#1e293b",
+                fg="#ffffff" if p_key == "ALL" else "#cbd5e1",
+                activebackground="#0369a1",
+                activeforeground="#ffffff",
+                relief="flat",
+                font=("Segoe UI", 8, "bold" if p_key == "ALL" else "normal"),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+            )
+            b.pack(side=tk.LEFT, padx=(0, 4))
+            self._pill_buttons[p_key] = b
+
         # Updates Treeview Table
         table_container = ttk.Frame(self.tab_updater, style="Card.TFrame", padding=(1, 1, 1, 1))
         table_container.pack(fill=tk.BOTH, expand=True, pady=2)
 
-        columns = ("name", "id", "current", "available", "trust", "status")
+        columns = ("name", "id", "current", "available", "semver", "trust", "status")
         self.tree = ttk.Treeview(table_container, columns=columns, show="headings", selectmode="extended", height=7)
 
         self.tree.heading("name", text="Application Name", anchor="w")
         self.tree.heading("id", text="Package ID", anchor="w")
-        self.tree.heading("current", text="Installed Version", anchor="center")
-        self.tree.heading("available", text="New Version", anchor="center")
+        self.tree.heading("current", text="Installed", anchor="center")
+        self.tree.heading("available", text="Available", anchor="center")
+        self.tree.heading("semver", text="Risk / CVE", anchor="center")
         self.tree.heading("trust", text="Trust Gate", anchor="center")
         self.tree.heading("status", text="Update Status", anchor="center")
 
-        self.tree.column("name", width=260, minwidth=170, anchor="w")
-        self.tree.column("id", width=210, minwidth=140, anchor="w")
-        self.tree.column("current", width=115, minwidth=85, anchor="center")
-        self.tree.column("available", width=115, minwidth=85, anchor="center")
-        self.tree.column("trust", width=130, minwidth=110, anchor="center")
-        self.tree.column("status", width=160, minwidth=120, anchor="center")
+        self.tree.column("name", width=230, minwidth=150, anchor="w")
+        self.tree.column("id", width=190, minwidth=130, anchor="w")
+        self.tree.column("current", width=95, minwidth=75, anchor="center")
+        self.tree.column("available", width=95, minwidth=75, anchor="center")
+        self.tree.column("semver", width=115, minwidth=90, anchor="center")
+        self.tree.column("trust", width=115, minwidth=95, anchor="center")
+        self.tree.column("status", width=150, minwidth=110, anchor="center")
 
         tree_scroll_y = ttk.Scrollbar(table_container, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=tree_scroll_y.set)
@@ -2428,6 +2567,27 @@ class UpdateManagerApp(tk.Tk):
             label="🪟 Open Windows Update Settings",
             command=self.open_windows_update
         )
+        self.menu_quick_tools.add_command(
+            label="⚡ Install Pending Windows / Driver Updates (WUA)",
+            command=self.install_pending_windows_updates
+        )
+        self.menu_quick_tools.add_separator()
+        self.menu_quick_tools.add_command(
+            label="🧹 Clean Orphaned Installer Cache",
+            command=self.run_cache_cleaner
+        )
+        self.menu_quick_tools.add_command(
+            label="💾 Export WinGet / DSC v3 Backup Bundle",
+            command=self.export_dsc_backup
+        )
+        self.menu_quick_tools.add_command(
+            label="⏰ Toggle Daily Background Scan (Task Scheduler)",
+            command=self.toggle_scheduled_background_scan
+        )
+        self.menu_quick_tools.add_command(
+            label="🔧 Repair WinGet Package Manager & Sources",
+            command=self.run_winget_repair
+        )
         self.menu_quick_tools.add_separator()
         self.menu_quick_tools.add_command(
             label="📜 Toggle Live Console Log Drawer",
@@ -2453,11 +2613,13 @@ class UpdateManagerApp(tk.Tk):
         def _update_settings_label():
             flags = []
             if self.restore_point_var.get():
-                flags.append("Restore Point")
+                flags.append("Restore")
             if self.silent_mode_var.get():
                 flags.append("Silent")
+            if self.hold_major_var.get():
+                flags.append("Hold Major")
             if self.include_unverified_var.get():
-                flags.append("Unverified Allowed")
+                flags.append("Unverified")
             summary = f" ({', '.join(flags)})" if flags else ""
             self.mb_update_settings.configure(text=f" ⚙ Update Settings{summary} ▾ ")
 
@@ -2470,6 +2632,39 @@ class UpdateManagerApp(tk.Tk):
             label="Silent Install Mode (--silent)",
             variable=self.silent_mode_var,
             command=_update_settings_label
+        )
+        self.menu_update_settings.add_checkbutton(
+            label="Parallel Pre-Download Next Package (N+1 Prefetch)",
+            variable=self.parallel_prefetch_var,
+            command=_update_settings_label
+        )
+        self.menu_update_settings.add_checkbutton(
+            label="Hold Major Version Upgrades (e.g. 3.x → 4.0)",
+            variable=self.hold_major_var,
+            command=_update_settings_label
+        )
+        self.menu_update_settings.add_checkbutton(
+            label="Scan Multi-Ecosystem Dev Tools (npm -g, Scoop, Choco, uv)",
+            variable=self.scan_ecosystems_var,
+            command=_update_settings_label
+        )
+        self.menu_update_settings.add_checkbutton(
+            label="Auto-Close App After Batch Finishes",
+            variable=self.auto_close_after_batch_var,
+            command=_update_settings_label
+        )
+        self.menu_update_settings.add_separator()
+        self.menu_update_settings.add_radiobutton(
+            label="Process Guard: Prompt Before Closing Running App",
+            variable=self.process_guard_policy_var, value="prompt"
+        )
+        self.menu_update_settings.add_radiobutton(
+            label="Process Guard: Auto-Close & De-Elevated Relaunch",
+            variable=self.process_guard_policy_var, value="auto_close"
+        )
+        self.menu_update_settings.add_radiobutton(
+            label="Process Guard: Skip Running Apps Automatically",
+            variable=self.process_guard_policy_var, value="skip"
         )
         self.menu_update_settings.add_separator()
         self.menu_update_settings.add_checkbutton(
@@ -2636,7 +2831,7 @@ class UpdateManagerApp(tk.Tk):
         )
         help_text.pack(fill=tk.BOTH, expand=True)
 
-        guide_content = """📘 WELCOME TO SOFTWARE UPDATE MANAGER & AUDITOR (v2.6)
+        guide_content = """📘 WELCOME TO SOFTWARE UPDATE MANAGER & AUDITOR (v3.0)
 ================================================================================
 The purpose of Software Update Manager is to keep your computer fully updated while proactively protecting it from unknown network intrusions, exposed local AI ports, and malicious payloads — 100% Free & Open-Source.
 
@@ -3897,21 +4092,26 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         self.log_ui(f"  • Found {len(installed)} installed software programs.")
         self.after(0, lambda: self.progress_var.set(55))
 
-        # STAGE 2B: Winget Upgradable Packages + Pinned + GitHub Standalone Scan
+        # STAGE 2B: WinGet COM/CLI + Store + Pinned + GitHub + Multi-Ecosystem + CVE Scan
         upgradable_apps = []
         try:
-            self.log_ui("[STAGE 2] Querying Winget repository, pinned holds & GitHub releases for available updates...")
+            self.log_ui("[STAGE 2] Querying WinGet COM/CLI, Microsoft Store, GitHub Releases & CVE catalogs...")
             upgradable_apps = check_winget_upgrades(
                 installed,
                 self.security_auditor,
                 include_pinned=True,
                 include_standalone=True,
+                include_ecosystems=self.scan_ecosystems_var.get(),
+                include_cves=True,
             )
             pinned_cnt = sum(1 for a in upgradable_apps if a.get("is_pinned"))
+            cve_cnt = sum(1 for a in upgradable_apps if a.get("cve_ids"))
             if pinned_cnt:
                 self.log_ui(f"  • Detected {pinned_cnt} pinned package update(s) (held unless explicitly selected).")
+            if cve_cnt:
+                self.log_ui(f"  • 🔴 Security Alert: {cve_cnt} pending package(s) flagged in CISA KEV / OSV.dev CVE feeds!")
         except Exception as e:
-            self.log_ui(f"[SCAN ERROR] Winget upgrade check failed: {e}")
+            self.log_ui(f"[SCAN ERROR] Multi-source upgrade check failed: {e}")
 
         # STAGE 2B.1: Check Antigravity / Electron In-App Staged Update
         try:
@@ -3948,41 +4148,25 @@ By requesting Administrator elevation once when the app starts (shown by the gre
 
         self.after(0, lambda: self.progress_var.set(80))
 
-        # STAGE 2C: Windows Update Check (Software & Hardware Drivers)
+        # STAGE 2C: Windows Update Check (Structured WUA COM — OS Patches & Drivers)
         self.windows_updates.clear()
         try:
-            self.log_ui("[STAGE 2] Checking Windows Update service for pending OS patches & drivers...")
-            ps_script = (
-                "$s = New-Object -ComObject Microsoft.Update.Session; "
-                "$sr = $s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0'); "
-                "foreach ($u in $sr.Updates) { "
-                "$isDrv = ($u.Categories | Where-Object { $_.Name -match 'Driver' }); "
-                "$prefix = if ($isDrv) { '[Driver] ' } else { '' }; "
-                "Write-Output ($prefix + $u.Title) }"
-            )
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            ps_proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True, text=True, errors="replace", timeout=45, startupinfo=startupinfo
-            )
-            for title in ps_proc.stdout.splitlines():
-                t = title.strip()
-                if t:
-                    self.windows_updates.append(t)
+            self.log_ui("[STAGE 2] Checking Windows Update Agent (WUA COM) for OS patches & optional drivers...")
+            wua_items = detection_engines.WindowsUpdateEngine.scan_windows_updates()
+            for wi in wua_items:
+                prefix = "[Driver] " if wi.get("is_driver") else ""
+                kb_tag = f" ({wi['kb']})" if wi.get("kb") and wi["kb"] not in wi["title"] else ""
+                self.windows_updates.append(f"{prefix}{wi['title']}{kb_tag}")
+            if detection_engines.WindowsUpdateEngine.is_system_reboot_pending():
+                self.log_ui("  • ⚠ Windows reports a pending system reboot to finish prior OS updates.")
         except Exception as e:
             self.log_ui(f"[SCAN INFO] Windows Update check skipped/note: {e}")
 
-        # STAGE 2D: Microsoft Store Service Sync
+        # STAGE 2D: Microsoft Store MDM / InstallService Sync
         try:
-            self.log_ui("[STAGE 2] Checking Microsoft Store background update service...")
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "Start-ScheduledTask -TaskPath '\\Microsoft\\Windows\\InstallService\\' -TaskName 'ScanForUpdates' -ErrorAction SilentlyContinue"],
-                capture_output=True, text=True, errors="replace", timeout=8, startupinfo=startupinfo
-            )
-            self.log_ui("  [✓] Microsoft Store InstallService background scan signaled.")
+            self.log_ui("[STAGE 2] Signaling Microsoft Store MDM / InstallService background scan...")
+            ok_st, st_msg = detection_engines.StoreMsixEngine.trigger_mdm_store_scan()
+            self.log_ui(f"  [{'✓' if ok_st else '!'}] {st_msg}")
         except Exception:
             pass
 
@@ -4111,18 +4295,51 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         )
         self.log_ui(f"[SCAN COMPLETE] {len(self.updates_list)} software updates ready | {len(self.windows_updates)} Windows OS updates pending.")
 
+    def _set_filter_pill(self, pill_key: str):
+        self.active_filter_pill.set(pill_key)
+        for k, btn in getattr(self, "_pill_buttons", {}).items():
+            active = (k == pill_key)
+            btn.configure(
+                bg="#0284c7" if active else "#1e293b",
+                fg="#ffffff" if active else "#cbd5e1",
+                font=("Segoe UI", 8, "bold" if active else "normal"),
+            )
+        self._refresh_updates_tree()
+
     def _refresh_updates_tree(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
 
         query = self.search_var.get().strip().lower()
+        pill = self.active_filter_pill.get() if hasattr(self, "active_filter_pill") else "ALL"
         for app in self.updates_list:
             if query and query not in app["name"].lower() and query not in app["id"].lower():
                 continue
+            if pill == "CVE" and not app.get("cve_ids"):
+                continue
+            elif pill == "MAJOR" and not app.get("is_major"):
+                continue
+            elif pill == "STORE" and not (app.get("is_store") or app.get("source", "").lower() == "msstore"):
+                continue
+            elif pill == "ECO" and not app.get("ecosystem"):
+                continue
+            elif pill == "ISSUE" and not (app.get("is_pinned") or app.get("tag") in ("failed", "reboot")):
+                continue
+
+            risk_cell = app.get("cve_badge") or app.get("semver_badge", "⚪ Update")
+            row_tag = "failed" if app.get("cve_ids") else app["tag"]
             self.tree.insert(
                 "", tk.END,
-                values=(app["name"], app["id"], app["current"], app["available"], app.get("trust", "🟢 Trusted"), app["status"]),
-                tags=(app["tag"],)
+                values=(
+                    app["name"],
+                    app["id"],
+                    app["current"],
+                    app["available"],
+                    risk_cell,
+                    app.get("trust", "🟢 Trusted"),
+                    app["status"],
+                ),
+                tags=(row_tag,)
             )
 
     def _refresh_inventory_tree(self):
@@ -4148,10 +4365,15 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         skipped_pins = [a["name"] for a in self.updates_list if a.get("is_pinned")]
         if skipped_pins:
             self.log_ui(f"[PIN GUARD] Skipping pinned package(s) in Push All: {', '.join(skipped_pins)} (use 'Update Selected' to override).")
+        if self.hold_major_var.get():
+            held_majors = [a["name"] for a in pending if a.get("is_major")]
+            pending = [a for a in pending if not a.get("is_major")]
+            if held_majors:
+                self.log_ui(f"[MAJOR HOLD] Holding major version jump(s): {', '.join(held_majors)}.")
         if not pending:
             messagebox.showinfo(
-                "Only Pinned Updates Remaining",
-                "All non-pinned updates are complete. Highlight pinned item(s) and click 'Update Selected' to override a pin.",
+                "No Eligible Updates Remaining",
+                "All eligible updates are complete (pinned or held major updates can still be upgraded via 'Update Selected').",
                 parent=self,
             )
             return
@@ -4216,6 +4438,8 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         """Create and bind right-click context menu for application inspection & actions."""
         self.context_menu = tk.Menu(self, tearoff=0, bg="#1e293b", fg="#f8fafc", activebackground="#334155", activeforeground="#ffffff")
         self.context_menu.add_command(label="🛡️ View Security & Trust Details", command=self._show_security_details)
+        self.context_menu.add_command(label="📋 AI Changelog & Risk Summary", command=self._show_ai_changelog_summary)
+        self.context_menu.add_command(label="📌 Toggle Native WinGet Pin (Hold)", command=self._toggle_native_pin)
         self.context_menu.add_command(label="🔍 Inspect on VirusTotal", command=self._open_virustotal_inspection)
         self.context_menu.add_command(label="📂 Open File Location", command=self._open_app_file_location)
         self.context_menu.add_separator()
@@ -4332,6 +4556,156 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         else:
             webbrowser.open(f"https://www.virustotal.com/gui/search/{urllib.parse.quote(app.get('name', ''))}")
 
+    def _show_ai_changelog_summary(self):
+        app = self._get_selected_app()
+        if not app:
+            return
+        self.log_ui(f"[AI CHANGELOG] Summarizing release notes for {app['name']} ({app['current']} → {app['available']})...")
+
+        def _work():
+            res = local_ai_advisor.ChangelogTriage.summarize_update(
+                app["id"], app["name"], app["current"], app["available"],
+                existing_notes=app.get("release_notes", ""),
+                existing_url=app.get("release_notes_url", ""),
+            )
+            msg = (
+                f"Application : {app['name']} ({app['id']})\n"
+                f"Version Jump: {app['current']} → {app['available']} ({app.get('semver_badge', '')})\n"
+                f"Risk Assessment: {res['risk_tag']}\n"
+                f"Engine: {res['backend']}\n\n"
+                f"Summary:\n{res['summary']}"
+            )
+            if res.get("notes_url"):
+                msg += f"\n\nRelease Notes URL:\n{res['notes_url']}"
+            self.after(0, lambda: messagebox.showinfo(f"AI Changelog Summary — {app['name']}", msg, parent=self))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _toggle_native_pin(self):
+        app = self._get_selected_app()
+        if not app or ":" in app["id"]:
+            return
+        currently_pinned = bool(app.get("is_pinned"))
+
+        def _work():
+            if currently_pinned:
+                ok, msg = execution_pipeline.PinSync.unpin_package(app["id"])
+                if ok:
+                    app["is_pinned"] = False
+                    app["status"] = "Pending Update"
+                    app["tag"] = "pending"
+            else:
+                ok, msg = execution_pipeline.PinSync.pin_package(app["id"], blocking=True)
+                if ok:
+                    app["is_pinned"] = True
+                    app["status"] = "📌 Pinned (Hold)"
+                    app["tag"] = "reboot"
+            self.log_ui(f"[PIN SYNC] {msg}")
+            self.after(0, self._refresh_updates_tree)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def diagnose_last_failure(self):
+        ctx = self.last_failed_context
+        if not ctx:
+            messagebox.showinfo("AI Failure Diagnosis", "No failed package updates recorded in this session yet.", parent=self)
+            return
+
+        def _work():
+            diag = local_ai_advisor.FailureDiagnoser.diagnose(
+                ctx["name"], ctx["id"], ctx["exit_code"], ctx["log_tail"]
+            )
+            cmd_str = " ".join(diag["fix_command"])
+            prompt_msg = (
+                f"Package: {diag['app_name']} ({diag['pkg_id']})\n"
+                f"Exit Code: {diag['exit_code']}  |  Analyzer: {diag['backend']}\n\n"
+                f"Root Cause:\n{diag['root_cause']}\n\n"
+                f"Suggested Level 2 Fix ({diag['fix_label']}):\n{cmd_str}\n\n"
+                "Run this remediation command now?"
+            )
+
+            def _ask():
+                if messagebox.askyesno("🔍 AI Failure Diagnosis & Remediation", prompt_msg, parent=self):
+                    threading.Thread(target=self._run_remediation_cmd, args=(diag["fix_command"], diag["app_name"]), daemon=True).start()
+
+            self.after(0, _ask)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _run_remediation_cmd(self, cmd: list, app_name: str):
+        self.log_ui(f"[L2 REMEDIATION] Running fix for {app_name}: {' '.join(cmd)}")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+            self.log_ui(f"[L2 REMEDIATION] Finished with exit code {res.returncode}.")
+        except Exception as e:
+            self.log_ui(f"[L2 REMEDIATION ERROR] {e}")
+
+    def run_cache_cleaner(self):
+        res = execution_pipeline.CacheCleaner.clean_installer_caches()
+        msg = f"Removed {res['files_removed']} orphaned temp installer file(s) and reclaimed {res['mb_reclaimed']} MB."
+        self.log_ui(f"[CACHE CLEANER] {msg}")
+        messagebox.showinfo("🧹 Installer Cache Cleaned", msg, parent=self)
+
+    def export_dsc_backup(self):
+        out_dir = filedialog.askdirectory(title="Select Folder for WinGet / DSC v3 Backup Bundle", parent=self)
+        if not out_dir:
+            return
+        self.log_ui(f"[DSC BACKUP] Exporting packages, DSC v3 manifest & pins to {out_dir}...")
+
+        def _work():
+            ok, msg = execution_pipeline.DscExporter.export_dsc_and_bundle(out_dir)
+            self.log_ui(f"[DSC BACKUP] {msg}")
+            self.after(0, lambda: messagebox.showinfo("WinGet / DSC Backup Complete", msg, parent=self))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def toggle_scheduled_background_scan(self):
+        ans = messagebox.askyesnocancel(
+            "⏰ Scheduled Daily Background Scan",
+            "Click YES to enable a daily 09:00 silent background scan (Windows Task Scheduler + Toast notifications).\n"
+            "Click NO to remove the scheduled task.\n"
+            "Click Cancel to leave unchanged.",
+            parent=self,
+        )
+        if ans is None:
+            return
+        ok, msg = execution_pipeline.TaskSchedulerManager.configure_scheduled_scan(
+            enable=bool(ans), schedule="DAILY", time_str="09:00", script_path=str(Path(__file__).resolve())
+        )
+        self.log_ui(f"[SCHEDULER] {msg}")
+        messagebox.showinfo("Task Scheduler", msg, parent=self)
+
+    def run_winget_repair(self):
+        self.log_ui("[WINGET REPAIR] Running Repair-WinGetPackageManager & winget source update...")
+
+        def _work():
+            ok, msg = detection_engines.WinGetClientEngine().repair_winget()
+            self.log_ui(f"[WINGET REPAIR] {msg}")
+            self.after(0, lambda: messagebox.showinfo("WinGet Engine Repair", msg, parent=self))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def install_pending_windows_updates(self):
+        if not self.windows_updates:
+            messagebox.showinfo("Windows Update", "No pending Windows OS or Driver updates detected.", parent=self)
+            return
+        ans = messagebox.askyesno(
+            "Install Windows OS & Driver Updates?",
+            f"Install {len(self.windows_updates)} pending Windows Update(s) directly via WUA COM?\n\n"
+            + "\n".join(f"• {u}" for u in self.windows_updates[:8]),
+            parent=self,
+        )
+        if not ans:
+            return
+
+        def _work():
+            ok, msg = detection_engines.WindowsUpdateEngine.install_windows_updates_com(
+                include_drivers=True, log_cb=self.log_ui
+            )
+            self.after(0, lambda: messagebox.showinfo("Windows Update (WUA)", msg, parent=self))
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _open_app_file_location(self):
         app = self._get_selected_app()
         if not app:
@@ -4361,7 +4735,9 @@ By requesting Administrator elevation once when the app starts (shown by the gre
             if len(vals) > 1 and vals[1] == pkg_id:
                 if current_ver:
                     vals[2] = current_ver
-                if len(vals) >= 6:
+                if len(vals) >= 7:
+                    vals[6] = status
+                elif len(vals) >= 6:
                     vals[5] = status
                 elif len(vals) >= 5:
                     vals[4] = status
@@ -4389,16 +4765,25 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         success_count = 0
         reboot_count = 0
         failed_count = 0
+        relaunch_queue: List[str] = []
+        preloader = execution_pipeline.ParallelPreDownloader() if self.parallel_prefetch_var.get() else None
 
         for idx, app in enumerate(targets, 1):
             if self.stop_requested:
                 self.log_ui("[BATCH STOPPED] Stopped by user before starting next package.")
                 break
 
+            # Prefetch N+1 Winget package in background while N installs sequentially
+            if preloader and idx < total:
+                nxt = targets[idx]
+                if not nxt.get("direct_installer_url") and not nxt.get("ecosystem") and not nxt.get("in_app_relaunch"):
+                    preloader.prefetch_next(nxt["id"], log_cb=self.log_ui)
+
             pkg_id = app["id"]
             name = app["name"]
             old_ver = app["current"]
             avail_ver = app["available"]
+            exe_path = app.get("security", {}).get("exe_path", "")
 
             pct = ((idx - 1) / total) * 100
             self.after(0, lambda v=pct: self.progress_var.set(v))
@@ -4421,6 +4806,69 @@ By requesting Administrator elevation once when the app starts (shown by the gre
                 r_text = "; ".join(reasons) if reasons else "Unsigned or unverified executable"
                 self.log_ui(f"⚠️ [SECURITY GATE] SKIPPED: {name} ({r_text}) — Enable 'Allow Unverified' to update.")
                 self.after(0, lambda p=pkg_id: self._set_app_state(p, status="⚠ Skipped (Unverified)", tag="reboot"))
+                continue
+
+            # PRE-UPDATE PROCESS GUARD (Running App Check)
+            running_procs = execution_pipeline.ProcessGuard.find_running_processes(exe_path, name)
+            if running_procs:
+                policy = self.process_guard_policy_var.get()
+                if policy == "skip":
+                    self.log_ui(f"⏭ [PROCESS GUARD] Skipping {name} (running PID(s): {[p['pid'] for p in running_procs]}).")
+                    self.after(0, lambda p=pkg_id: self._set_app_state(p, status="⏭ Skipped (Running)", tag="reboot"))
+                    continue
+                elif policy == "auto_close":
+                    self.log_ui(f"🔄 [PROCESS GUARD] Auto-closing {name} before update (will relaunch de-elevated)...")
+                    _, to_relaunch = execution_pipeline.ProcessGuard.close_processes_gracefully(running_procs)
+                    relaunch_queue.extend(to_relaunch)
+                else:
+                    # Prompt user on main thread
+                    prompt_done = threading.Event()
+                    prompt_ans = {"close": False}
+
+                    def _ask_close(n=name):
+                        prompt_ans["close"] = messagebox.askyesno(
+                            "Running Application Detected",
+                            f"{n} is currently running and may lock installer files.\n\n"
+                            "Close it now and relaunch automatically after updating?",
+                            parent=self,
+                        )
+                        prompt_done.set()
+
+                    self.after(0, _ask_close)
+                    prompt_done.wait(timeout=120)
+                    if prompt_ans["close"]:
+                        _, to_relaunch = execution_pipeline.ProcessGuard.close_processes_gracefully(running_procs)
+                        relaunch_queue.extend(to_relaunch)
+                    else:
+                        self.log_ui(f"⏭ [PROCESS GUARD] User chose to skip running app {name}.")
+                        self.after(0, lambda p=pkg_id: self._set_app_state(p, status="⏭ Skipped (Running)", tag="reboot"))
+                        continue
+
+            # Multi-Ecosystem CLI Upgrade Runner (npm -g, Scoop, Chocolatey, uv)
+            if app.get("upgrade_cmd"):
+                self.log_ui("-" * 54)
+                self.log_ui(f"[{idx}/{total}] Ecosystem Upgrade: {name} ({old_ver} -> {avail_ver})")
+                try:
+                    startupinfo = subprocess.STARTUPINFO()
+                    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    eco_res = subprocess.run(
+                        app["upgrade_cmd"], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=300, startupinfo=startupinfo
+                    )
+                    if eco_res.returncode == 0:
+                        success_count += 1
+                        self.verified_session_count += 1
+                        self.after(0, lambda p=pkg_id, v=f"{old_ver} → {avail_ver}": self._set_app_state(p, current_ver=v, status="✓ Verified (Eco)", tag="verified"))
+                        self.after(0, lambda c=self.verified_session_count: self.card_ver_val.config(text=str(c)))
+                        self.log_ui(f"[VERIFIED] {name} updated cleanly via {app.get('ecosystem')}.")
+                    else:
+                        failed_count += 1
+                        self.last_failed_context = {"name": name, "id": pkg_id, "exit_code": eco_res.returncode, "log_tail": (eco_res.stdout + "\n" + eco_res.stderr)[-1200:]}
+                        self.after(0, lambda p=pkg_id: self._set_app_state(p, status="✗ Eco Failed", tag="failed"))
+                except Exception as e:
+                    failed_count += 1
+                    self.log_ui(f"[ERROR] Ecosystem upgrade failed for {name}: {e}")
+                    self.after(0, lambda p=pkg_id: self._set_app_state(p, status="✗ Error", tag="failed"))
                 continue
 
             # In-App Auto-Updater Relaunch (e.g. Antigravity staged update ready)
@@ -4508,53 +4956,27 @@ By requesting Administrator elevation once when the app starts (shown by the gre
             self.log_ui("-" * 54)
             self.log_ui(f"[{idx}/{total}] Upgrading: {name} ({pkg_id}) | {old_ver} -> {avail_ver}")
 
-            def _build_winget_cmd(use_silent: bool) -> list:
-                c = [
-                    "winget", "upgrade",
-                    "--id", pkg_id,
-                    "--exact",
-                    "--accept-source-agreements",
-                    "--accept-package-agreements",
-                ]
-                if app.get("is_pinned"):
-                    c.append("--include-pinned")
-                if use_silent:
-                    c.extend(["--silent", "--disable-interactivity"])
-                return c
-
             try:
                 startupinfo = subprocess.STARTUPINFO()
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-                def _run_winget_once(use_silent: bool) -> int:
-                    p = subprocess.Popen(
-                        _build_winget_cmd(use_silent),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        startupinfo=startupinfo,
-                    )
-                    while True:
-                        line = p.stdout.readline()
-                        if not line and p.poll() is not None:
-                            break
-                        if line:
-                            stripped = line.strip()
-                            if stripped and len(stripped) > 2 and not all(ch in "-\\|/" for ch in stripped):
-                                self.log_ui(f"  > {stripped}", to_file=False)
-                    return p.wait(timeout=600)
-
-                return_code = _run_winget_once(self.silent_mode_var.get())
-                # 0x8A150013 = Installer does not support silent mode; retry interactively once
-                if self.silent_mode_var.get() and (return_code & 0xFFFFFFFF) == 0x8A150013:
-                    self.log_ui(f"  ⚠ Silent install not supported for {name}; retrying in interactive mode...")
-                    return_code = _run_winget_once(False)
-
-                decoded_badge, decoded_desc = decode_winget_exit_code(return_code)
+                return_code, decoded_badge, tail_log = execution_pipeline.ExitCodeRecovery.execute_winget_with_recovery(
+                    pkg_id=pkg_id,
+                    silent=self.silent_mode_var.get(),
+                    is_pinned=bool(app.get("is_pinned")),
+                    source=app.get("source", ""),
+                    log_cb=lambda m: self.log_ui(m, to_file=False),
+                    stop_check=lambda: self.stop_requested,
+                )
+                _, decoded_desc = execution_pipeline.ExitCodeRecovery.explain_exit_code(return_code)
                 self.log_ui(f"[EXIT CODE] {name} finished with code {return_code} ({decoded_desc})")
+                if return_code not in (0, 3010, 1641, -1978335189) and (return_code & 0xFFFFFFFF) not in (0x8A15002B, 0x8A15010D):
+                    self.last_failed_context = {
+                        "name": name,
+                        "id": pkg_id,
+                        "exit_code": return_code,
+                        "log_tail": tail_log,
+                    }
 
                 # Special handling for developer CLI tools with registry desync (e.g. Google Cloud SDK)
                 if pkg_id.lower() == "google.cloudsdk":
@@ -4596,6 +5018,11 @@ By requesting Administrator elevation once when the app starts (shown by the gre
                 u_code = return_code & 0xFFFFFFFF
                 # 0 = OK, -1978335189 (0x8A15002B) = No applicable upgrade found (already up to date)
                 if return_code in (0, -1978335189, 0x8A15002B, 0x8A15010D) or u_code in (0x8A15002B, 0x8A15010D) or verified:
+                    smoke_ok, smoke_msg = execution_pipeline.SmokeVerifier.verify_post_update(exe_path, pkg_id)
+                    if not smoke_ok:
+                        self.log_ui(f"  ⚠ [SMOKE CHECK] {name}: {smoke_msg}")
+                    else:
+                        self.log_ui(f"  ✓ [SMOKE CHECK] {smoke_msg}")
                     success_count += 1
                     self.verified_session_count += 1
                     final_ver = verified_ver or avail_ver
@@ -4622,6 +5049,13 @@ By requesting Administrator elevation once when the app starts (shown by the gre
                 self.after(0, lambda p=pkg_id: self._set_app_state(p, status="✗ Error", tag="failed"))
 
             time.sleep(1.0)
+
+        # De-elevated relaunch for any applications closed by Process Guard
+        for r_exe in dict.fromkeys(relaunch_queue):
+            if execution_pipeline.ProcessGuard.relaunch_de_elevated(r_exe):
+                self.log_ui(f"[PROCESS GUARD] Relaunched de-elevated: {os.path.basename(r_exe)}")
+        if preloader:
+            preloader.cleanup()
 
         self.after(0, lambda: self.progress_var.set(100))
         self.after(100, lambda: self._on_batch_complete(total, success_count, reboot_count, failed_count))
@@ -4691,7 +5125,14 @@ By requesting Administrator elevation once when the app starts (shown by the gre
         )
         if self.windows_updates:
             msg += f"\nReminder: {len(self.windows_updates)} Windows OS Update(s) are available in Windows Settings."
-        messagebox.showinfo("Update Batch Summary", msg)
+        if self.auto_close_after_batch_var.get():
+            execution_pipeline.TaskSchedulerManager.send_windows_toast(
+                "Software Update Manager",
+                f"Batch finished: {success} verified, {reboot} reboot needed, {failed} failed.",
+            )
+            self.after(1200, self.destroy)
+        else:
+            messagebox.showinfo("Update Batch Summary", msg)
 
     # -----------------------------------------------------------------
     # EXPORT FULL AUDIT REPORT
@@ -4764,6 +5205,16 @@ By requesting Administrator elevation once when the app starts (shown by the gre
 
 
 if __name__ == "__main__":
+    if "--background-scan" in sys.argv:
+        inst = scan_installed_registry_apps()
+        upds = check_winget_upgrades(inst, SecurityAuditor(), include_pinned=True, include_standalone=True, include_cves=True)
+        cve_cnt = sum(1 for u in upds if u.get("cve_ids"))
+        if upds:
+            title = f"Software Update Manager: {len(upds)} Update(s) Ready"
+            body = f"{cve_cnt} security/CVE flagged. Open Software Update Manager to review." if cve_cnt else "Open Software Update Manager to install silently."
+            execution_pipeline.TaskSchedulerManager.send_windows_toast(title, body)
+        sys.exit(0)
+
     enable_high_dpi()
     # Automatically request Administrator privileges on startup unless --no-admin is passed
     if "--no-admin" not in sys.argv and "--elevated" not in sys.argv and not is_User_Admin():
