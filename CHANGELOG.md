@@ -5,6 +5,31 @@ This project adheres strictly to a **Zero-Dependency Architecture** (100% Python
 
 ---
 
+## [v3.0.0] — 2026-12-10
+
+### ✨ Major Release — All 4 Modernization Phases (100% Python Standard Library)
+- **Phase 1 — Next-Gen Multi-Source Detection (`detection_engines.py`)**:
+  - **Structured WinGet COM / PowerShell Engine (`Microsoft.WinGet.Client`)**: Replaces fragile table scraping with structured JSON from `Get-WinGetPackage` (with elevated user `PSModulePath` injection, `Repair-WinGetPackageManager` self-healing, and automatic CLI fallback).
+  - **Actionable Microsoft Store / MSIX Updates**: Direct `msstore` discovery & headless updates plus `MDM_EnterpriseModernAppManagement` CIM update scan triggers.
+  - **Multi-Ecosystem Dev Package Scanners**: Canonical-path discovery & update execution for `npm -g`, `Scoop`, `Chocolatey`, and `uv` tools.
+  - **Generalized Electron `app-update.yml` GitHub Release Scanner**: Auto-parses `resources\app-update.yml` across `%LOCALAPPDATA%\Programs` & Registry locations with a 6-hour local JSON cache.
+  - **Structured WUA COM Engine**: Full KB + Optional Hardware Driver inspection, pending reboot check, and optional supervised in-app WUA COM installation.
+- **Phase 2 — Hardened Execution Pipeline (`execution_pipeline.py`)**:
+  - **Pre-Update Process Guard**: Detects running/locked app PIDs with **Prompt**, **Skip Running**, or **Auto-Close & De-Elevated Relaunch** (`explorer.exe` user token).
+  - **Smart Exit-Code Recovery**: Automatic `3x` backoff retry on MSI mutex busy (`1618` / `0x8A150102`), `winget source update` retry on hash mismatch (`0x8A150011`), and interactive fallback on `0x8A150013`.
+  - **Parallel `N+1` Pre-Download**: Background `winget download` + SHA-256 verification of the next package while the current package installs sequentially.
+  - **SemVer Risk Badges & Native Pin Sync**: `🟢 Patch` / `🔵 Minor` / `🟠 Major` classification, **"Hold Major Upgrades"** toggle, and bidirectional `winget pin add/remove --blocking`.
+  - **DSC v3 Backup, Smoke Verifier, Cache Cleaner & Task Scheduler**: 1-click `winget export` / `winget configure export` backup, post-update PE/`--version` smoke check, orphaned temp cache cleanup with MB reclaimed, and daily silent background scans with Windows 11 Toast notifications (`--background-scan`).
+- **Phase 3 — Local-First AI Advisor & MCP v3.0 (`local_ai_advisor.py`, `agent_bridge.py`)**:
+  - **Local LLM Backend Detection**: Auto-detects localhost **Ollama** (`:11434`) or **LM Studio** (`:1234`) with 0 persistent GPU VRAM overhead and instant offline heuristic fallback.
+  - **AI Changelog Summarizer & 1-Click Failure Diagnosis**: On-demand release-note triage (`🛡️ Security Fix` / `🟢 Safe Patch` / `⚠️ Breaking Change`) and Live Console `🔍 Diagnose Failure` Level 2 remediation.
+  - **MCP 2025/2026 Annotations & Native WinGet MCP Bridge**: Added `readOnlyHint`/`destructiveHint` annotations, auto-registration of Microsoft's `WindowsPackageManagerMCPServer.exe`, and L3 `run_policy_auto_patch`.
+- **Phase 4 — CVE Priority Badges & Focused Filter Pills (`cve_auditor.py`, `update_manager.py`)**:
+  - **Zero-API-Key OSV.dev + CISA KEV Auditor**: 12-hour cached vulnerability lookup floating `🔴 KEV` / `🔴 CVE` packages to the top of the table.
+  - **Focused Filter Pills**: 1-click pills for `All`, `🔴 Security / CVE`, `🟠 Major Jumps`, `🛍️ Store / MSIX`, `📦 Dev Ecosystems`, and `⚠️ Failed / Pinned`.
+
+---
+
 ## [v2.6.0] — 2026-11-24
 
 ### 🐛 Fixed & Enhanced
